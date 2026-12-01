@@ -54,7 +54,10 @@ func (f *memFile) Sync() error {
 		return fmt.Errorf("vfs: sync on closed file")
 	}
 	f.m.Syncs++
-	f.ino.synced = append([]byte(nil), f.ino.data...)
+	// Sharing the backing array is safe: writes only append past len, and
+	// Truncate caps the slice so the next append reallocates.
+	n := len(f.ino.data)
+	f.ino.synced = f.ino.data[:n:n]
 	return nil
 }
 
