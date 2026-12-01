@@ -60,6 +60,8 @@ type Params struct {
 	FaultEvery    int64   `json:"fault_every_ms"`
 	Partitions    bool    `json:"partitions"`
 	Crashes       bool    `json:"crashes"`
+	Pauses        bool    `json:"pauses"`
+	Storms        bool    `json:"storms"`
 	PowerLoss     bool    `json:"power_loss"`
 	TornWrites    bool    `json:"torn_writes"`
 	ClockSkew     float64 `json:"clock_skew"`
@@ -83,6 +85,8 @@ func ParamsFor(seed uint64, nodes int) Params {
 		FaultEvery:    pick[int64](r, 100, 300, 800, 2000),
 		Partitions:    r.IntN(10) < 7,
 		Crashes:       r.IntN(10) < 7,
+		Pauses:        r.IntN(10) < 6,
+		Storms:        r.IntN(10) < 5,
 		PowerLoss:     r.IntN(10) < 3,
 		TornWrites:    r.IntN(2) == 0,
 		ClockSkew:     pick(r, 0, 0.1, 0.3),
@@ -118,6 +122,8 @@ type Summary struct {
 	Messages    int        `json:"messages"`
 	Dropped     int        `json:"dropped"`
 	Crashes     int        `json:"crashes"`
+	Pauses      int        `json:"pauses"`
+	Storms      int        `json:"storms"`
 	Partitions  int        `json:"partitions"`
 	TornBytes   int64      `json:"torn_bytes"`
 	Leaders     int        `json:"leaders"`
@@ -196,6 +202,10 @@ type simNode struct {
 	applied   uint64
 	last      node.Status
 	leaderIn  uint64
+	// pausedUntil freezes the process: no ticks, no message handling, but
+	// memory is kept. When it resumes it still believes whatever it believed
+	// before, which is how stale leaders appear in real clusters.
+	pausedUntil int64
 }
 
 type client struct {
@@ -224,10 +234,13 @@ type sim struct {
 	nodes   map[raft.ID]*simNode
 	clients []*client
 	blocked map[[2]raft.ID]bool
-	rec     *recorder
-	sum     Summary
-	viol    *Violation
-	history []check.Op
+	// stormUntil adds a large extra delay to every message sent before it,
+	// so responses from one term routinely arrive in the next.
+	stormUntil int64
+	rec        *recorder
+	sum        Summary
+	viol       *Violation
+	history    []check.Op
 
 	quiescing bool
 	leaders   map[uint64]raft.ID
@@ -321,7 +334,7 @@ func (s *sim) run() {
 		s.clients = append(s.clients, c)
 		s.at(int64(s.rng.IntN(50)), &event{kind: evClientSend, client: i})
 	}
-	if s.p.Partitions || s.p.Crashes || s.p.PowerLoss {
+	if s.p.Partitions || s.p.Crashes || s.p.PowerLoss || s.p.Pauses || s.p.Storms {
 		s.at(s.faultGap(), &event{kind: evFault})
 	}
 	s.at(s.cfg.Duration, &event{kind: evQuiesce})
@@ -358,6 +371,9 @@ func (s *sim) handle(e *event) {
 		if nd.n == nil || nd.inc != e.inc {
 			return
 		}
+		if s.deferPaused(nd, e) {
+			return
+		}
 		if err := nd.n.Tick(); err != nil {
 			s.fail("node-error", "%v", err)
 			return
@@ -366,12 +382,15 @@ func (s *sim) handle(e *event) {
 		s.at(nd.tickEvery, &event{kind: evTick, node: nd.id, inc: nd.inc})
 	case evDeliver:
 		nd := s.nodes[e.msg.To]
-		if nd.n == nil {
+		if nd.n == nil || s.deferPaused(nd, e) {
 			return
 		}
 		nd.n.Step(e.msg)
 		s.flush(nd)
 	case evRequest:
+		if s.deferPaused(s.nodes[e.req.to], e) {
+			return
+		}
 		s.serve(e.req)
 	case evResponse:
 		s.receive(e.resp)
@@ -397,6 +416,14 @@ func (s *sim) handle(e *event) {
 		}
 	case evQuiesce:
 		s.quiescing = true
+		s.stormUntil = 0
+		for _, nd := range s.nodes {
+			// A paused process would stay frozen while we judge liveness.
+			// Wake it; ticks already queued still fire on their own.
+			if nd.pausedUntil > s.now {
+				nd.pausedUntil = s.now
+			}
+		}
 		s.rec.add(Event{T: s.now, Kind: EvQuiesce})
 		if len(s.blocked) > 0 {
 			s.heal()
@@ -409,7 +436,35 @@ func (s *sim) handle(e *event) {
 	}
 }
 
+// deferPaused requeues an event for a paused node at the moment it resumes.
+// Requeued events keep their relative order because the queue breaks ties
+// by insertion sequence.
+func (s *sim) deferPaused(nd *simNode, e *event) bool {
+	if s.now >= nd.pausedUntil {
+		return false
+	}
+	e.at = nd.pausedUntil
+	s.push(e)
+	return true
+}
+
+func (s *sim) pause(nd *simNode) {
+	if nd.n == nil || s.now < nd.pausedUntil {
+		return
+	}
+	nd.pausedUntil = s.now + 100 + s.rng.Int64N(1000)
+	s.sum.Pauses++
+	s.rec.add(Event{T: s.now, Kind: EvPause, Node: uint64(nd.id), At: nd.pausedUntil})
+}
+
+func (s *sim) storm() {
+	s.stormUntil = s.now + 200 + s.rng.Int64N(1500)
+	s.sum.Storms++
+	s.rec.add(Event{T: s.now, Kind: EvStorm, At: s.stormUntil})
+}
+
 func (s *sim) start(nd *simNode) {
+	nd.pausedUntil = 0
 	skew := 1 + s.p.ClockSkew*(2*s.rng.Float64()-1)
 	nd.tickEvery = max(int64(float64(tickMs)*skew+0.5), 5)
 	nd.inc++
@@ -467,21 +522,32 @@ func (s *sim) flush(nd *simNode) {
 }
 
 func (s *sim) delay() int64 {
+	// After faults stop, delivery is prompt and reliable so the liveness
+	// check measures the cluster rather than the fault schedule.
+	if s.quiescing {
+		return 1
+	}
 	d := 1 + s.rng.Int64N(s.p.MaxDelay)
 	if s.p.SlowRate > 0 && s.rng.Float64() < s.p.SlowRate {
 		d += s.rng.Int64N(10*s.p.MaxDelay + 50)
+	}
+	if s.now < s.stormUntil {
+		d += s.rng.Int64N(400)
 	}
 	return d
 }
 
 func (s *sim) lost(from, to raft.ID) bool {
+	if s.quiescing {
+		return false
+	}
 	return s.blocked[[2]raft.ID{from, to}] || (s.p.DropRate > 0 && s.rng.Float64() < s.p.DropRate)
 }
 
 func (s *sim) send(m raft.Message) {
 	s.sum.Messages++
 	copies := 1
-	if s.p.DupRate > 0 && s.rng.Float64() < s.p.DupRate {
+	if !s.quiescing && s.p.DupRate > 0 && s.rng.Float64() < s.p.DupRate {
 		copies = 2
 	}
 	for i := 0; i < copies; i++ {
@@ -641,6 +707,12 @@ func (s *sim) fault() {
 	if s.p.PowerLoss {
 		choices = append(choices, "power")
 	}
+	if s.p.Pauses {
+		choices = append(choices, "pause", "pause-leader", "pause-leader")
+	}
+	if s.p.Storms {
+		choices = append(choices, "storm")
+	}
 	if len(choices) == 0 {
 		return
 	}
@@ -658,6 +730,16 @@ func (s *sim) fault() {
 		for _, nd := range s.upNodes() {
 			s.crash(nd)
 		}
+	case "pause":
+		if up := s.upNodes(); len(up) > 0 {
+			s.pause(up[s.rng.IntN(len(up))])
+		}
+	case "pause-leader":
+		if nd := s.leader(); nd != nil {
+			s.pause(nd)
+		}
+	case "storm":
+		s.storm()
 	case "heal":
 		if len(s.blocked) > 0 {
 			s.heal()
@@ -759,7 +841,7 @@ func (s *sim) clientSend(c *client) {
 		s.newOp(c)
 	}
 	req := &request{client: c.id, op: c.done, attempt: c.attempt, to: c.target, cmd: c.cmd}
-	if s.p.DropRate == 0 || s.rng.Float64() >= s.p.DropRate {
+	if s.quiescing || s.p.DropRate == 0 || s.rng.Float64() >= s.p.DropRate {
 		s.at(s.delay(), &event{kind: evRequest, req: req})
 	}
 	s.at(clientTimeout, &event{kind: evClientTimeout, client: c.id, attempt: c.attempt})
@@ -777,7 +859,7 @@ func (s *sim) serve(req *request) {
 		}
 		resp.client, resp.op, resp.attempt, resp.from = req.client, req.op, req.attempt, nd.id
 		resp.lead = nd.n.Status().Lead
-		if s.p.DropRate == 0 || s.rng.Float64() >= s.p.DropRate {
+		if s.quiescing || s.p.DropRate == 0 || s.rng.Float64() >= s.p.DropRate {
 			s.at(s.delay(), &event{kind: evResponse, resp: resp})
 		}
 	}

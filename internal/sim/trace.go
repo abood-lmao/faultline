@@ -12,6 +12,8 @@ const (
 	EvMsg       = "msg"
 	EvCrash     = "crash"
 	EvRestart   = "restart"
+	EvPause     = "pause"
+	EvStorm     = "storm"
 	EvPartition = "partition"
 	EvHeal      = "heal"
 	EvCall      = "call"
