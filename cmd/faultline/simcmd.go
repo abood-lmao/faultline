@@ -73,6 +73,13 @@ func runSim(args []string, stdout, stderr io.Writer) int {
 		Bugs:     canary.Bugs,
 		BugName:  canary.Name,
 		Trace:    *trace != "",
+		MaxMsg:   canary.MaxMsg,
+		MaxDelay: canary.MaxDelay,
+		Drop:     canary.Drop,
+		Scenario: canary.Scenario,
+	}
+	if cfg.Nodes == 0 {
+		cfg.Nodes = canary.Nodes
 	}
 
 	if from == to {
@@ -88,7 +95,7 @@ func runSim(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			json.NewEncoder(stdout).Encode(sum)
 		} else {
-			printSummary(stdout, sum, sim.ParamsFor(from, *nodes), time.Since(start))
+			printSummary(stdout, sum, time.Since(start))
 			if *trace != "" {
 				fmt.Fprintf(stdout, "trace:       %s (view with: faultline viz %s)\n", *trace, *trace)
 			}
@@ -188,7 +195,8 @@ func runRange(cfg sim.Config, from, to uint64, workers int, budget time.Duration
 	return out
 }
 
-func printSummary(w io.Writer, s *sim.Summary, p sim.Params, took time.Duration) {
+func printSummary(w io.Writer, s *sim.Summary, took time.Duration) {
+	p := s.Params
 	status := "ok"
 	if !s.OK {
 		status = "FAIL"

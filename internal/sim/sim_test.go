@@ -1,13 +1,12 @@
 package sim
 
 import (
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
 	"sync"
 	"testing"
-
-	"github.com/abood-lmao/faultline/internal/node"
 )
 
 func seedsFromEnv(t *testing.T, def int) int {
@@ -65,7 +64,7 @@ func TestSeeds(t *testing.T) {
 
 // firstCanarySeed returns the smallest seed in 1..limit whose run violates
 // an invariant with bugs enabled.
-func firstCanarySeed(bugs node.Bugs, limit int) (uint64, *Summary) {
+func firstCanarySeed(c Canary, limit int) (uint64, *Summary) {
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 1 {
 		workers = 1
@@ -92,7 +91,11 @@ func firstCanarySeed(bugs node.Bugs, limit int) (uint64, *Summary) {
 				seed := next
 				next++
 				mu.Unlock()
-				sum, _ := Run(Config{Seed: seed, Bugs: bugs})
+				sum, _ := Run(Config{
+					Seed: seed, Bugs: c.Bugs, Nodes: c.Nodes,
+					MaxMsg: c.MaxMsg, MaxDelay: c.MaxDelay, Drop: c.Drop,
+					Scenario: c.Scenario,
+				})
 				if sum.OK {
 					continue
 				}
@@ -123,15 +126,22 @@ func TestCanariesAreFound(t *testing.T) {
 	}
 	for _, c := range Canaries {
 		t.Run(c.Name, func(t *testing.T) {
-			seed, sum := firstCanarySeed(c.Bugs, limit)
+			seed, sum := firstCanarySeed(c, limit)
 			if sum == nil {
 				t.Fatalf("%s not detected in %d seeds", c.Name, limit)
 			}
-			clean, _ := Run(Config{Seed: seed})
+			clean, _ := Run(Config{
+				Seed: seed, Nodes: c.Nodes, MaxMsg: c.MaxMsg, MaxDelay: c.MaxDelay, Drop: c.Drop,
+				Scenario: c.Scenario,
+			})
 			if !clean.OK {
 				t.Fatalf("seed %d fails without %s: %v", seed, c.Name, clean.Violation)
 			}
-			t.Logf("found %s at seed %d: %s", c.Name, seed, sum.Violation.Check)
+			extra := ""
+			if c.Nodes > 0 {
+				extra = fmt.Sprintf(" (%d nodes)", c.Nodes)
+			}
+			t.Logf("found %s at seed %d%s: %s", c.Name, seed, extra, sum.Violation.Check)
 		})
 	}
 }

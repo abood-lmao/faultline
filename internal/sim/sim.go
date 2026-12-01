@@ -44,6 +44,15 @@ type Config struct {
 	BugName string
 	// Trace keeps every event in memory for the viewer.
 	Trace bool
+	// Scenario, if set, runs that fixed schedule instead of the random one.
+	// "figure8" is the paper's Figure 8.
+	Scenario string
+	// MaxMsg, if non-zero, overrides the per-seed append batch.
+	MaxMsg int
+	// MaxDelay, if non-zero, overrides the per-seed delivery delay cap.
+	MaxDelay int64
+	// Drop, if set, overrides the per-seed message drop rate.
+	Drop *float64
 }
 
 // Params are the per-seed workload and fault settings. Varying them by
@@ -128,6 +137,7 @@ type Summary struct {
 	TornBytes   int64      `json:"torn_bytes"`
 	Leaders     int        `json:"leaders"`
 	Commit      uint64     `json:"commit"`
+	Params      Params     `json:"params"`
 }
 
 type evKind uint8
@@ -237,39 +247,64 @@ type sim struct {
 	// stormUntil adds a large extra delay to every message sent before it,
 	// so responses from one term routinely arrive in the next.
 	stormUntil int64
-	rec        *recorder
-	sum        Summary
-	viol       *Violation
-	history    []check.Op
+	// partitionUntil is the earliest virtual time a partition may be
+	// replaced or healed. Flapping the cut every fault hides the case
+	// where one server keeps a conflicting log entry while the others
+	// move on (paper Figure 8).
+	partitionUntil int64
+	rec            *recorder
+	sum            Summary
+	viol           *Violation
+	history        []check.Op
 
 	quiescing bool
 	leaders   map[uint64]raft.ID
 	committed map[uint64]raft.Entry
-	maxCommit uint64
+	// commitTerm is the term of the leader that first got this index applied.
+	// A leader of term T must hold every entry committed in a term below T.
+	// Entries committed later, in a higher term, are not its responsibility:
+	// a paused candidate can win an old election after the cluster has moved on.
+	commitTerm map[uint64]uint64
+	maxCommit  uint64
 }
 
 // Run executes one seed.
 func Run(cfg Config) (*Summary, *Trace) {
+	if cfg.Scenario == "figure8" {
+		return runFigure8(cfg)
+	}
 	if cfg.Duration == 0 {
 		cfg.Duration = 10_000
 	}
 	if cfg.Quiesce == 0 {
 		cfg.Quiesce = 3_000
 	}
+	p := ParamsFor(cfg.Seed, cfg.Nodes)
+	if cfg.MaxMsg > 0 {
+		p.MaxMsgEntries = cfg.MaxMsg
+	}
+	if cfg.MaxDelay > 0 {
+		p.MaxDelay = cfg.MaxDelay
+	}
+	if cfg.Drop != nil {
+		p.DropRate = *cfg.Drop
+	}
 	s := &sim{
-		cfg:       cfg,
-		p:         ParamsFor(cfg.Seed, cfg.Nodes),
-		rng:       rand.New(rand.NewPCG(cfg.Seed, 0x5eed)),
-		nodes:     map[raft.ID]*simNode{},
-		blocked:   map[[2]raft.ID]bool{},
-		rec:       newRecorder(cfg.Trace),
-		leaders:   map[uint64]raft.ID{},
-		committed: map[uint64]raft.Entry{},
+		cfg:        cfg,
+		p:          p,
+		rng:        rand.New(rand.NewPCG(cfg.Seed, 0x5eed)),
+		nodes:      map[raft.ID]*simNode{},
+		blocked:    map[[2]raft.ID]bool{},
+		rec:        newRecorder(cfg.Trace),
+		leaders:    map[uint64]raft.ID{},
+		committed:  map[uint64]raft.Entry{},
+		commitTerm: map[uint64]uint64{},
 	}
 	s.end = cfg.Duration + cfg.Quiesce
 	s.sum.Seed = cfg.Seed
 	s.run()
 
+	s.sum.Params = s.p
 	s.sum.Fingerprint = fmt.Sprintf("%016x", s.rec.h.Sum64())
 	s.sum.OK = s.viol == nil
 	s.sum.Violation = s.viol
@@ -452,7 +487,9 @@ func (s *sim) pause(nd *simNode) {
 	if nd.n == nil || s.now < nd.pausedUntil {
 		return
 	}
-	nd.pausedUntil = s.now + 100 + s.rng.Int64N(1000)
+	// Short enough that a paused server can wake while a delayed message
+	// from the previous term is still in flight.
+	nd.pausedUntil = s.now + 40 + s.rng.Int64N(350)
 	s.sum.Pauses++
 	s.rec.add(Event{T: s.now, Kind: EvPause, Node: uint64(nd.id), At: nd.pausedUntil})
 }
@@ -506,7 +543,10 @@ func (s *sim) crash(nd *simNode) {
 	nd.disk.Crash(s.rng, s.p.TornWrites)
 	s.sum.Crashes++
 	s.rec.add(Event{T: s.now, Kind: EvCrash, Node: uint64(nd.id)})
-	s.at(50+int64(s.rng.IntN(1500)), &event{kind: evRestart, node: nd.id, inc: nd.inc})
+	// A restart that waits longer than a one-way delay hides Figure 8:
+	// the current-term no-op arrives everywhere before the server that
+	// holds the conflicting entry can campaign.
+	s.at(20+s.rng.Int64N(280), &event{kind: evRestart, node: nd.id, inc: nd.inc})
 }
 
 func (s *sim) flush(nd *simNode) {
@@ -551,18 +591,30 @@ func (s *sim) send(m raft.Message) {
 		copies = 2
 	}
 	for i := 0; i < copies; i++ {
-		drop := s.lost(m.From, m.To)
-		d := s.delay()
-		s.rec.add(Event{
-			T: s.now, Kind: EvMsg, From: uint64(m.From), To: uint64(m.To),
-			Type: string(m.Type), Term: m.Term, At: s.now + d, Drop: drop, Entries: len(m.Entries),
-		})
-		if drop {
-			s.sum.Dropped++
-			continue
-		}
-		s.at(d, &event{kind: evDeliver, msg: m})
+		s.emit(m, 0)
 	}
+	// One message in a hundred also arrives hundreds of milliseconds late.
+	// A correct server ignores it once its term has moved on. A server that
+	// treats the old response as current does not, which is the stale-response
+	// canary.
+	if !s.quiescing && s.rng.Float64() < 0.01 {
+		s.sum.Messages++
+		s.emit(m, 200+s.rng.Int64N(800))
+	}
+}
+
+func (s *sim) emit(m raft.Message, extra int64) {
+	drop := s.lost(m.From, m.To)
+	d := s.delay() + extra
+	s.rec.add(Event{
+		T: s.now, Kind: EvMsg, From: uint64(m.From), To: uint64(m.To),
+		Type: string(m.Type), Term: m.Term, At: s.now + d, Drop: drop, Entries: len(m.Entries),
+	})
+	if drop {
+		s.sum.Dropped++
+		return
+	}
+	s.at(d, &event{kind: evDeliver, msg: m})
 }
 
 func (s *sim) observe(nd *simNode) {
@@ -602,32 +654,40 @@ func (s *sim) onApply(nd *simNode, e raft.Entry) {
 		return
 	}
 	s.committed[e.Index] = raft.Entry{Index: e.Index, Term: e.Term, Type: e.Type, Data: append([]byte(nil), e.Data...)}
+	s.commitTerm[e.Index] = nd.n.Raft().Term()
 	s.maxCommit = max(s.maxCommit, e.Index)
 }
 
-// checkLeaderCompleteness: a new leader's log holds every entry any node
-// has applied (paper §5.4, Leader Completeness). This is also where a
-// committed entry lost to a crash shows up.
+// checkLeaderCompleteness: a leader of term T has every entry committed in
+// a term below T (paper §5.4, Leader Completeness). Entries committed in
+// T or later are not required. A candidate can be paused with a quorum of
+// votes already in flight, resume, and only then learn that it won, after
+// a higher term has committed a longer log.
 func (s *sim) checkLeaderCompleteness(nd *simNode) {
 	r := nd.n.Raft()
+	leadTerm := r.Term()
 	snap := r.SnapIndex()
-	if r.LastIndex() < s.maxCommit {
-		s.fail("leader-completeness", "node %d leads term %d with last index %d, but index %d is committed",
-			nd.id, r.Term(), r.LastIndex(), s.maxCommit)
-		return
-	}
-	ents := r.Entries()
-	for _, e := range ents {
-		if e.Index > s.maxCommit {
-			break
-		}
-		c, ok := s.committed[e.Index]
-		if !ok || e.Index <= snap {
+	for idx := uint64(1); idx <= s.maxCommit; idx++ {
+		ct, ok := s.commitTerm[idx]
+		if !ok || ct >= leadTerm {
 			continue
 		}
-		if c.Term != e.Term || string(c.Data) != string(e.Data) {
-			s.fail("leader-completeness", "node %d leads term %d with index %d term %d, but term %d was committed there",
-				nd.id, r.Term(), e.Index, e.Term, c.Term)
+		if idx > r.LastIndex() {
+			s.fail("leader-completeness", "node %d leads term %d with last index %d, but index %d was committed in term %d",
+				nd.id, leadTerm, r.LastIndex(), idx, ct)
+			return
+		}
+		if idx <= snap {
+			continue
+		}
+		c, ok := s.committed[idx]
+		if !ok {
+			continue
+		}
+		got, ok := r.LogTerm(idx)
+		if !ok || got != c.Term {
+			s.fail("leader-completeness", "node %d leads term %d with index %d term %d, but term %d was committed there in term %d",
+				nd.id, leadTerm, idx, got, c.Term, ct)
 			return
 		}
 	}
@@ -701,7 +761,11 @@ func (s *sim) fault() {
 	if s.p.Crashes && len(s.upNodes()) > 0 {
 		choices = append(choices, "crash", "crash", "crash-leader", "crash-leader")
 	}
-	if s.p.Partitions {
+	// A partition stays up long enough for an election and a round of
+	// replication on each side. Replacing it immediately would heal the
+	// cut before either side could commit.
+	holdPartition := len(s.blocked) > 0 && s.now < s.partitionUntil
+	if s.p.Partitions && !holdPartition {
 		choices = append(choices, "isolate", "isolate-leader", "split", "oneway", "heal", "heal")
 	}
 	if s.p.PowerLoss {
@@ -781,12 +845,14 @@ func (s *sim) partition(kind string) {
 			s.blocked[[2]raft.ID{o, perm[0]}] = true
 		}
 	}
+	s.partitionUntil = s.now + 500 + s.rng.Int64N(1500)
 	s.sum.Partitions++
 	s.rec.add(Event{T: s.now, Kind: EvPartition, Blocked: s.blockedList()})
 }
 
 func (s *sim) heal() {
 	s.blocked = map[[2]raft.ID]bool{}
+	s.partitionUntil = 0
 	s.rec.add(Event{T: s.now, Kind: EvHeal})
 }
 

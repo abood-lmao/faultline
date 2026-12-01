@@ -14,6 +14,17 @@ type Canary struct {
 	Name string
 	Desc string
 	Bugs node.Bugs
+	// Nodes fixes the cluster size when the seed's choice cannot exhibit
+	// the bug. Zero keeps the size ParamsFor picks.
+	Nodes int
+	// MaxMsg, if non-zero, fixes how many entries one AppendEntries carries.
+	MaxMsg int
+	// MaxDelay, if non-zero, fixes the cap on one-way delay.
+	MaxDelay int64
+	// Drop, if set, fixes the independent message drop rate.
+	Drop *float64
+	// Scenario, if set, runs that schedule instead of the random swarm.
+	Scenario string
 }
 
 // Canaries lists the injected bugs, in the order docs/testing.md reports them.
@@ -27,6 +38,12 @@ var Canaries = []Canary{
 		Name: "commit-old-term",
 		Desc: "commit an entry from an earlier term once it is on a majority (paper Figure 8)",
 		Bugs: node.Bugs{Bugs: raft.Bugs{CommitOldTerm: true}},
+		// Random schedules close this window before a conflicting server
+		// can be elected: the leader's no-op goes out immediately and a
+		// heartbeat resets election timers. The canary runs the paper's
+		// Figure 8 schedule instead, on the same node and log code.
+		Scenario: "figure8",
+		Nodes:    5,
 	},
 	{
 		Name: "accept-stale-responses",

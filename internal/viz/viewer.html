@@ -329,7 +329,7 @@ function renderCursor() {
   else lines.push("partition: " + blocked.map(p => p[0] + "↛" + p[1]).join("  "));
   for (const e of recent.slice(-8)) {
     if (e.k === "call" || e.k === "return") {
-      lines.push(fmt(e.t) + "  c" + e.c + " " + e.k + " " + (e.op || "") + " " + (e.key || "") + " " + (e.result || e.value || ""));
+      lines.push(fmt(e.t) + "  c" + (e.c ?? 0) + " " + e.k + " " + (e.op || "") + " " + (e.key || "") + " " + (e.result || e.value || ""));
     } else if (e.k === "crash" || e.k === "restart" || e.k === "pause") {
       lines.push(fmt(e.t) + "  node " + e.n + " " + e.k);
     } else if (e.k === "storm") {
