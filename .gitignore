@@ -1,5 +1,6 @@
 /bin/
 /data/
+/.cluster/
 /dist/
 /coverage/
 .cluster/
