@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>faultline trace</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f1ea;
+    --paper: #fffcf8;
+    --ink: #1c1915;
+    --muted: #6e675e;
+    --line: #e3dcd1;
+    --leader: #1f7a45;
+    --candidate: #e2a21a;
+    --pre: #f3d48a;
+    --follower: #e6e1d8;
+    --down: #e7c8c2;
+    --pause: #c9d5e4;
+    --bad: #9c2c2c;
+    --ok: #1f7a45;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+    padding: 22px 28px 28px;
+  }
+  header { display: flex; justify-content: space-between; gap: 24px; align-items: flex-end; }
+  h1 { font-size: 20px; font-weight: 650; margin: 0; letter-spacing: -0.02em; }
+  h1 span { color: var(--muted); font-weight: 450; }
+  .result { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 13px; text-align: right; }
+  .result.fail { color: var(--bad); }
+  .result.ok { color: var(--ok); }
+  .banner {
+    margin-top: 12px;
+    padding: 8px 12px;
+    background: #f8e8e6;
+    border-left: 3px solid var(--bad);
+    color: #6e2424;
+    font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  .controls { display: flex; gap: 10px; align-items: center; margin: 14px 0; }
+  button, .speed {
+    font: inherit;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  button[aria-pressed="true"], .speed[aria-pressed="true"] { border-color: var(--ink); }
+  input[type="range"] { flex: 1; }
+  .clock { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; min-width: 11em; text-align: right; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -2px; margin-right: 4px; border: 1px solid rgba(0,0,0,.08); }
+  .board { display: flex; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .gutter { width: 230px; flex: none; border-right: 1px solid var(--line); }
+  .node {
+    height: 44px;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .node:last-child { border-bottom: 0; }
+  .node b { font-weight: 650; }
+  .node .meta { color: var(--muted); font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 12px; }
+  .sheet { position: relative; flex: 1; min-width: 0; }
+  .bar {
+    position: absolute;
+    height: 28px;
+    border-radius: 3px;
+    overflow: hidden;
+    font-size: 11px;
+    line-height: 28px;
+    padding: 0 6px;
+    color: #2a261f;
+    white-space: nowrap;
+  }
+  .bar.leader { background: var(--leader); color: #f4fff7; }
+  .bar.candidate { background: var(--candidate); }
+  .bar.pre-candidate { background: var(--pre); }
+  .bar.follower { background: var(--follower); }
+  .bar.down { background: repeating-linear-gradient(-45deg, var(--down), var(--down) 4px, #f3ddd9 4px, #f3ddd9 8px); }
+  .pause {
+    position: absolute;
+    height: 28px;
+    background: repeating-linear-gradient(90deg, transparent, transparent 3px, var(--pause) 3px, var(--pause) 5px);
+    opacity: .85;
+    pointer-events: none;
+  }
+  .mark { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--bad); }
+  .mark.quiesce { border-left-color: var(--muted); }
+  .mark span {
+    position: absolute;
+    top: 2px;
+    left: 4px;
+    font-size: 11px;
+    color: var(--bad);
+    white-space: nowrap;
+  }
+  .mark.quiesce span { color: var(--muted); }
+  #cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--ink); pointer-events: none; }
+  #arrows { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .lower { display: grid; grid-template-columns: 1.3fr .7fr; gap: 16px; margin-top: 14px; }
+  .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; min-height: 180px; }
+  .panel h2 { margin: 0 0 8px; font-size: 13px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  ul { list-style: none; margin: 0; padding: 0; font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 12px; }
+  li { padding: 2px 0; border-bottom: 1px solid var(--line); }
+  li:last-child { border-bottom: 0; }
+  .drop { color: var(--muted); text-decoration: line-through; }
+  footer { margin-top: 10px; color: var(--muted); font-size: 12px; }
+  @media (max-width: 800px) {
+    .lower { grid-template-columns: 1fr; }
+    .gutter { width: 140px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>faultline <span>trace</span></h1>
+    <div id="sub"></div>
+  </div>
+  <div id="result" class="result"></div>
+</header>
+<div id="banner"></div>
+<div class="controls">
+  <button id="play" type="button" aria-pressed="false">Play</button>
+  <button class="speed" type="button" data-speed="1">1×</button>
+  <button class="speed" type="button" data-speed="10" aria-pressed="true">10×</button>
+  <button class="speed" type="button" data-speed="50">50×</button>
+  <input id="slider" type="range" min="0" max="1000" value="0" aria-label="virtual time">
+  <div id="clock" class="clock"></div>
+</div>
+<div class="legend">
+  <span><i class="swatch" style="background:var(--follower)"></i>follower</span>
+  <span><i class="swatch" style="background:var(--pre)"></i>pre-candidate</span>
+  <span><i class="swatch" style="background:var(--candidate)"></i>candidate</span>
+  <span><i class="swatch" style="background:var(--leader)"></i>leader</span>
+  <span><i class="swatch" style="background:var(--down)"></i>down</span>
+  <span><i class="swatch" style="background:var(--pause)"></i>paused</span>
+</div>
+<div class="board">
+  <div class="gutter" id="gutter"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+<div class="lower">
+  <section class="panel">
+    <h2>Messages at the cursor</h2>
+    <ul id="msgs"></ul>
+  </section>
+  <section class="panel">
+    <h2>Partition, clients, faults</h2>
+    <ul id="side"></ul>
+  </section>
+</div>
+<footer id="foot"></footer>
+<script id="trace" type="application/json">__TRACE__</script>
+<script>
+const trace = JSON.parse(document.getElementById("trace").textContent);
+const events = Array.isArray(trace.events) ? trace.events : [];
+const nodes = Array.isArray(trace.nodes) && trace.nodes.length ? trace.nodes : [1];
+let end = Math.max(trace.end || 0, trace.duration || 0, 1);
+for (const e of events) end = Math.max(end, e.t || 0, e.at || 0);
+
+const LANE = 44;
+let cursor = 0;
+let speed = 10;
+let playing = false;
+let lastFrame = 0;
+
+const violation = events.find(e => e.k === "violation");
+if (violation) cursor = violation.t;
+else if (trace.duration) cursor = Math.min(trace.duration, end);
+
+function fmt(t) {
+  if (end >= 2000) return (t / 1000).toFixed(2) + "s";
+  return Math.round(t) + "ms";
+}
+function pct(t) { return Math.max(0, Math.min(100, (t / end) * 100)); }
+
+function segments(id) {
+  const segs = [];
+  const pauses = [];
+  let cur = { t0: 0, role: "follower", term: 0, commit: 0, lead: 0 };
+  for (const e of events) {
+    if (e.n !== id) continue;
+    if (e.k === "state") {
+      if (e.t > cur.t0) segs.push(Object.assign({ t1: e.t }, cur));
+      cur = { t0: e.t, role: e.role || "follower", term: e.term || 0, commit: e.commit || 0, lead: e.lead || 0 };
+    } else if (e.k === "crash") {
+      if (e.t > cur.t0) segs.push(Object.assign({ t1: e.t }, cur));
+      cur = { t0: e.t, role: "down", term: cur.term, commit: cur.commit, lead: 0 };
+    } else if (e.k === "restart") {
+      if (e.t > cur.t0) segs.push(Object.assign({ t1: e.t }, cur));
+      cur = { t0: e.t, role: "follower", term: cur.term, commit: cur.commit, lead: 0 };
+    } else if (e.k === "pause") {
+      pauses.push({ t0: e.t, t1: e.at || e.t });
+    }
+  }
+  if (end > cur.t0) segs.push(Object.assign({ t1: end }, cur));
+  return { segs, pauses };
+}
+
+function stateAt(id, t) {
+  const built = segments(id);
+  let st = { role: "follower", term: 0, commit: 0, lead: 0, paused: false };
+  for (const s of built.segs) {
+    if (s.t0 <= t) st = s;
+  }
+  st.paused = built.pauses.some(p => p.t0 <= t && t < p.t1);
+  return st;
+}
+
+function blockedAt(t) {
+  let cur = [];
+  for (const e of events) {
+    if (e.t > t) break;
+    if (e.k === "partition") cur = e.blocked || [];
+    if (e.k === "heal" || e.k === "quiesce") cur = [];
+  }
+  return cur;
+}
+
+function renderStatic() {
+  const gutter = document.getElementById("gutter");
+  const sheet = document.getElementById("sheet");
+  gutter.innerHTML = "";
+  sheet.innerHTML = "";
+  sheet.style.height = (nodes.length * LANE) + "px";
+  nodes.forEach((id, i) => {
+    const name = document.createElement("div");
+    name.className = "node";
+    name.id = "node-" + id;
+    gutter.appendChild(name);
+    const built = segments(id);
+    for (const s of built.segs) {
+      const bar = document.createElement("div");
+      bar.className = "bar " + (s.role || "follower");
+      bar.style.left = pct(s.t0) + "%";
+      bar.style.width = Math.max(pct(s.t1) - pct(s.t0), 0.2) + "%";
+      bar.style.top = (i * LANE + 8) + "px";
+      if (pct(s.t1) - pct(s.t0) > 7) bar.textContent = s.role;
+      sheet.appendChild(bar);
+    }
+    for (const p of built.pauses) {
+      const band = document.createElement("div");
+      band.className = "pause";
+      band.style.left = pct(p.t0) + "%";
+      band.style.width = Math.max(pct(p.t1) - pct(p.t0), 0.2) + "%";
+      band.style.top = (i * LANE + 8) + "px";
+      sheet.appendChild(band);
+    }
+  });
+  for (const e of events) {
+    if (e.k !== "violation" && e.k !== "quiesce") continue;
+    const mark = document.createElement("div");
+    mark.className = "mark" + (e.k === "quiesce" ? " quiesce" : "");
+    mark.style.left = pct(e.t) + "%";
+    const label = document.createElement("span");
+    label.textContent = e.k === "violation" ? (e.check || "violation") : "quiesce";
+    mark.appendChild(label);
+    sheet.appendChild(mark);
+  }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.id = "arrows";
+  sheet.appendChild(svg);
+  const cursorEl = document.createElement("div");
+  cursorEl.id = "cursor";
+  sheet.appendChild(cursorEl);
+  sheet.addEventListener("click", (ev) => {
+    const r = sheet.getBoundingClientRect();
+    const x = Math.min(Math.max(ev.clientX - r.left, 0), r.width);
+    setCursor(end * (x / Math.max(r.width, 1)));
+  });
+}
+
+function renderCursor() {
+  document.getElementById("cursor").style.left = pct(cursor) + "%";
+  document.getElementById("slider").value = String(Math.round(cursor));
+  document.getElementById("clock").textContent = fmt(cursor) + " / " + fmt(end);
+  for (const id of nodes) {
+    const st = stateAt(id, cursor);
+    const el = document.getElementById("node-" + id);
+    const extra = st.paused ? " · paused" : "";
+    el.innerHTML = "<b>" + escapeText(id + "  " + st.role + extra) + "</b>" +
+      "<div class='meta'>" + escapeText("term " + st.term + " · commit " + st.commit +
+      (st.lead ? " · lead " + st.lead : "")) + "</div>";
+  }
+  const inflight = [];
+  const recent = [];
+  for (const e of events) {
+    if (e.k === "msg") {
+      const at = e.at || e.t;
+      if (e.t <= cursor && at >= cursor - 30) inflight.push(e);
+    } else if (e.t <= cursor && e.t >= cursor - Math.max(end * 0.05, 200)) {
+      if (e.k === "call" || e.k === "return" || e.k === "crash" || e.k === "restart" || e.k === "partition" || e.k === "pause" || e.k === "storm") {
+        recent.push(e);
+      }
+    }
+  }
+  const msgList = document.getElementById("msgs");
+  const shown = inflight.slice(-12);
+  if (shown.length === 0) {
+    msgList.innerHTML = "<li>no messages in flight</li>";
+  } else {
+    msgList.innerHTML = shown.map(m => {
+      const cls = m.drop ? " class='drop'" : "";
+      const text = fmt(m.t) + "  " + m.from + " → " + m.to + "  " + m.type +
+        "  t" + (m.term || 0) + (m.entries ? "  +" + m.entries : "") + (m.drop ? "  dropped" : "");
+      return "<li" + cls + ">" + escapeText(text) + "</li>";
+    }).join("");
+  }
+  drawArrows(inflight.filter(m => !m.drop).slice(-8));
+  const side = document.getElementById("side");
+  const blocked = blockedAt(cursor);
+  const lines = [];
+  if (blocked.length === 0) lines.push("partition: none");
+  else lines.push("partition: " + blocked.map(p => p[0] + "↛" + p[1]).join("  "));
+  for (const e of recent.slice(-8)) {
+    if (e.k === "call" || e.k === "return") {
+      lines.push(fmt(e.t) + "  c" + e.c + " " + e.k + " " + (e.op || "") + " " + (e.key || "") + " " + (e.result || e.value || ""));
+    } else if (e.k === "crash" || e.k === "restart" || e.k === "pause") {
+      lines.push(fmt(e.t) + "  node " + e.n + " " + e.k);
+    } else if (e.k === "storm") {
+      lines.push(fmt(e.t) + "  delay storm until " + fmt(e.at || e.t));
+    } else if (e.k === "partition") {
+      lines.push(fmt(e.t) + "  partition changed");
+    }
+  }
+  side.innerHTML = lines.map(s => "<li>" + escapeText(s) + "</li>").join("");
+}
+
+function drawArrows(msgs) {
+  const svg = document.getElementById("arrows");
+  const w = svg.clientWidth || svg.parentNode.clientWidth || 800;
+  const h = nodes.length * LANE;
+  svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+  const index = {};
+  nodes.forEach((id, i) => { index[id] = i; });
+  svg.innerHTML = msgs.map(m => {
+    if (index[m.from] === undefined || index[m.to] === undefined) return "";
+    const x1 = (m.t / end) * w;
+    const x2 = ((m.at || m.t) / end) * w;
+    const y1 = index[m.from] * LANE + LANE / 2;
+    const y2 = index[m.to] * LANE + LANE / 2;
+    return "<line x1='" + x1 + "' y1='" + y1 + "' x2='" + x2 + "' y2='" + y2 +
+      "' stroke='#1c1915' stroke-opacity='0.45' stroke-width='1.2' marker-end='url(#ah)'/>";
+  }).join("");
+  if (!document.getElementById("ah")) {
+    const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+    defs.innerHTML = "<marker id='ah' markerWidth='6' markerHeight='6' refX='5' refY='3' orient='auto'><path d='M0,0 L6,3 L0,6 Z' fill='#1c1915'/></marker>";
+    svg.insertBefore(defs, svg.firstChild);
+  }
+}
+
+function escapeText(s) {
+  return String(s).replace(/[&<>]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
+}
+
+function setCursor(t) {
+  cursor = Math.max(0, Math.min(end, t));
+  renderCursor();
+}
+
+function header() {
+  const p = trace.params || {};
+  const bits = ["seed " + trace.seed, nodes.length + " nodes"];
+  if (trace.clients) bits.push(trace.clients + " clients");
+  if (p.keys) bits.push(p.keys + " keys");
+  if (trace.bug && trace.bug !== "none") bits.push("bug " + trace.bug);
+  document.getElementById("sub").textContent = bits.join("  ·  ");
+  const res = trace.result || {};
+  const el = document.getElementById("result");
+  if (res.ok === false) {
+    el.className = "result fail";
+    el.textContent = "FAIL";
+  } else {
+    el.className = "result ok";
+    el.textContent = "ok";
+  }
+  if (violation) {
+    document.getElementById("banner").className = "banner";
+    document.getElementById("banner").textContent =
+      (violation.check || "violation") + " at " + fmt(violation.t) + "\n" + (violation.detail || "");
+  }
+  const r = trace.result || {};
+  document.getElementById("foot").textContent =
+    "Virtual time. " + (r.messages || 0) + " messages, " + (r.crashes || 0) + " crashes, " +
+    (r.partitions || 0) + " partitions, " + (r.ops || 0) + " client ops. Fingerprint " + (r.fingerprint || "-") + ".";
+}
+
+document.getElementById("play").addEventListener("click", () => {
+  playing = !playing;
+  document.getElementById("play").setAttribute("aria-pressed", playing ? "true" : "false");
+  document.getElementById("play").textContent = playing ? "Pause" : "Play";
+  lastFrame = 0;
+  if (playing && cursor >= end) cursor = 0;
+  if (playing) requestAnimationFrame(frame);
+});
+for (const b of document.querySelectorAll(".speed")) {
+  b.addEventListener("click", () => {
+    speed = Number(b.dataset.speed);
+    for (const o of document.querySelectorAll(".speed")) o.setAttribute("aria-pressed", o === b ? "true" : "false");
+  });
+}
+document.getElementById("slider").max = String(Math.ceil(end));
+document.getElementById("slider").addEventListener("input", (ev) => {
+  playing = false;
+  document.getElementById("play").setAttribute("aria-pressed", "false");
+  document.getElementById("play").textContent = "Play";
+  setCursor(Number(ev.target.value));
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === " " && ev.target.tagName !== "INPUT") {
+    ev.preventDefault();
+    document.getElementById("play").click();
+  }
+});
+
+function frame(now) {
+  if (!playing) return;
+  if (lastFrame) {
+    cursor += (now - lastFrame) * speed;
+    if (cursor >= end) {
+      cursor = end;
+      playing = false;
+      document.getElementById("play").textContent = "Play";
+      document.getElementById("play").setAttribute("aria-pressed", "false");
+    }
+    renderCursor();
+  }
+  lastFrame = now;
+  if (playing) requestAnimationFrame(frame);
+}
+
+header();
+renderStatic();
+renderCursor();
+</script>
+</body>
+</html>
