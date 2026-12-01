@@ -324,6 +324,7 @@ func (r *Raft) LastIndex() uint64 {
 func (r *Raft) LogTerm(index uint64) (uint64, bool) { return r.log.term(index) }
 func (r *Raft) Entries() []Entry                    { return r.log.entries() }
 func (r *Raft) Snap() Snapshot                      { return r.log.snapshot() }
+func (r *Raft) SnapIndex() uint64                   { return r.log.snapIndex }
 
 func (r *Raft) quorum() int { return len(r.peers)/2 + 1 }
 
@@ -496,6 +497,11 @@ func (r *Raft) Advance() {
 	r.snapSave = nil
 	r.applySnap = nil
 }
+
+// Ready returns the outputs accumulated since the last Advance. Step and
+// Tick return the same value; callers that batch several inputs can ignore
+// those and read Ready once.
+func (r *Raft) Ready() Ready { return r.ready() }
 
 func (r *Raft) ready() Ready {
 	rd := Ready{
