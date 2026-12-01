@@ -120,9 +120,10 @@ type Bugs struct {
 	// CommitOldTerm commits a prefix once it is on a quorum, even when the
 	// entry at that index is from an older term (paper Figure 8).
 	CommitOldTerm bool
-	// IgnoreStaleTerm drops RPC responses that carry a newer term, so a
-	// leader that has lost the term does not step down.
-	IgnoreStaleTerm bool
+	// AcceptStaleResponses handles vote and append responses from earlier
+	// terms as if they were current, so a delayed grant from an old election
+	// counts toward a new one.
+	AcceptStaleResponses bool
 }
 
 // Rand is the only source of randomness inside the state machine.
@@ -141,6 +142,8 @@ type Config struct {
 	Rand          Rand
 	LeadLease     bool
 	Bugs          Bugs
+	// MaxMsgEntries caps the entries in one AppendEntries. Zero means 32.
+	MaxMsgEntries int
 
 	Term     uint64
 	Vote     ID
@@ -209,6 +212,8 @@ type Raft struct {
 	queuedTo   uint64
 	readStates []ReadState
 	reads      []*readReq
+	waitReads  []uint64
+	readSeq    uint64
 	ackedOnce  bool
 	maxAppend  int
 }
@@ -222,6 +227,7 @@ type progress struct {
 
 type readReq struct {
 	ctx   uint64
+	seq   uint64
 	index uint64
 	acks  map[ID]bool
 }
@@ -272,6 +278,7 @@ func New(cfg Config) (*Raft, error) {
 		rand:          cfg.Rand,
 		leadLease:     cfg.LeadLease,
 		bugs:          cfg.Bugs,
+		maxAppend:     cfg.MaxMsgEntries,
 		role:          RoleFollower,
 		term:          cfg.Term,
 		vote:          cfg.Vote,
@@ -377,9 +384,6 @@ func (r *Raft) Step(m Message) Ready {
 		return r.ready()
 	}
 	if m.Term > r.term {
-		if r.bugs.IgnoreStaleTerm && isResponse(m.Type) {
-			return r.ready()
-		}
 		// A server that has heard from a leader recently ignores a vote
 		// request instead of bumping its term. This is what makes Pre-Vote
 		// safe against a server that was partitioned and rejoins.
@@ -394,8 +398,11 @@ func (r *Raft) Step(m Message) Ready {
 			r.becomeFollower(m.Term, lead)
 		}
 	} else if m.Term < r.term && m.Term != 0 {
-		r.rejectStale(m)
-		return r.ready()
+		if !r.bugs.AcceptStaleResponses || !isResponse(m.Type) {
+			r.rejectStale(m)
+			return r.ready()
+		}
+		m.Term = r.term
 	}
 	switch m.Type {
 	case MsgVote:
@@ -429,7 +436,10 @@ func (r *Raft) Propose(data []byte) (Ready, bool) {
 	return r.ready(), true
 }
 
-// ReadIndex starts a linearizable read (dissertation §6.4).
+// ReadIndex starts a linearizable read (dissertation §6.4). The read is
+// answered by a ReadState in a later Ready, or dropped if this server stops
+// being leader first; callers time out and retry.
+//
 // With LeadLease set, a leader that still holds a quorum acknowledgement
 // returns immediately. The lease assumes clocks run at close enough rates
 // that another server cannot win an election before it expires; the
@@ -571,6 +581,7 @@ func (r *Raft) startElection() {
 	r.yes = map[ID]bool{r.id: true}
 	r.no = map[ID]bool{}
 	r.reads = nil
+	r.waitReads = nil
 	if len(r.peers) == 1 {
 		r.becomeLeader()
 		return
@@ -597,6 +608,7 @@ func (r *Raft) becomeLeader() {
 	r.heartbeatElapsed = 0
 	r.ackedOnce = false
 	r.reads = nil
+	r.waitReads = nil
 	last := r.log.lastIndex()
 	for _, id := range r.peers {
 		pr := r.prs[id]
@@ -627,6 +639,7 @@ func (r *Raft) becomeFollower(term uint64, lead ID) {
 		r.hsDirty = true
 	}
 	r.reads = nil
+	r.waitReads = nil
 	if changed {
 		r.electionElapsed = 0
 		r.rollTimeout()
@@ -727,7 +740,7 @@ func (r *Raft) handleAppend(m Message) {
 		// Leader is probing behind our committed snapshot. Tell it that
 		// prefix is present; do not report an uncommitted suffix as matched.
 		r.commitTo(min(m.Commit, r.log.snapIndex))
-		r.send(Message{Type: MsgAppResp, To: m.From, Index: r.log.snapIndex})
+		r.send(Message{Type: MsgAppResp, To: m.From, Index: r.log.snapIndex, Context: m.Context})
 		return
 	}
 	newEnts, trunc, ok := r.log.appendFrom(m.Index, m.LogTerm, m.Entries)
@@ -740,6 +753,7 @@ func (r *Raft) handleAppend(m Message) {
 			Index:     m.Index,
 			HintTerm:  hintTerm,
 			HintIndex: hintIndex,
+			Context:   m.Context,
 		})
 		return
 	}
@@ -754,7 +768,7 @@ func (r *Raft) handleAppend(m Message) {
 	// has not confirmed.
 	lastNew := m.Index + uint64(len(m.Entries))
 	r.commitTo(min(m.Commit, lastNew))
-	r.send(Message{Type: MsgAppResp, To: m.From, Index: lastNew})
+	r.send(Message{Type: MsgAppResp, To: m.From, Index: lastNew, Context: m.Context})
 }
 
 func (r *Raft) noteTrunc(from uint64) {
@@ -797,7 +811,7 @@ func (r *Raft) handleAppendResp(m Message) {
 	if r.quorumLive() {
 		r.ackedOnce = true
 	}
-	r.ackReads(m.From)
+	r.ackReads(m.From, m.Context)
 	if m.Reject {
 		// Only a response to the append we most recently sent is actionable.
 		// A hint that does not move next is ignored so a reject cannot spin.
@@ -864,12 +878,12 @@ func (r *Raft) handleSnap(m Message) {
 	}
 	snap := *m.Snapshot
 	if snap.Index <= r.commit {
-		r.send(Message{Type: MsgSnapResp, To: m.From, Index: r.log.lastIndex()})
+		r.send(Message{Type: MsgSnapResp, To: m.From, Index: r.commit, Context: m.Context})
 		return
 	}
 	if t, ok := r.log.term(snap.Index); ok && t == snap.Term {
 		r.commitTo(snap.Index)
-		r.send(Message{Type: MsgSnapResp, To: m.From, Index: r.log.lastIndex()})
+		r.send(Message{Type: MsgSnapResp, To: m.From, Index: snap.Index, Context: m.Context})
 		return
 	}
 	r.log.restore(snap)
@@ -888,7 +902,7 @@ func (r *Raft) handleSnap(m Message) {
 			r.prs[id].next = snap.Index + 1
 		}
 	}
-	r.send(Message{Type: MsgSnapResp, To: m.From, Index: snap.Index})
+	r.send(Message{Type: MsgSnapResp, To: m.From, Index: snap.Index, Context: m.Context})
 }
 
 func (r *Raft) handleSnapResp(m Message) {
@@ -901,7 +915,7 @@ func (r *Raft) handleSnapResp(m Message) {
 	if r.quorumLive() {
 		r.ackedOnce = true
 	}
-	r.ackReads(m.From)
+	r.ackReads(m.From, m.Context)
 	if m.Reject {
 		return
 	}
@@ -947,23 +961,13 @@ func (r *Raft) sendAppend(to ID) {
 		if pr.snapTick != 0 && r.ticks-pr.snapTick < r.heartbeatTick {
 			return
 		}
-		snap := r.log.snapshot()
-		r.send(Message{
-			Type:     MsgSnap,
-			To:       to,
-			Index:    snap.Index,
-			LogTerm:  snap.Term,
-			Snapshot: &snap,
-		})
-		pr.snapTick = r.ticks
+		r.sendSnap(to)
 		return
 	}
 	prev := pr.next - 1
 	term, ok := r.log.term(prev)
 	if !ok {
-		snap := r.log.snapshot()
-		r.send(Message{Type: MsgSnap, To: to, Snapshot: &snap, Index: snap.Index, LogTerm: snap.Term})
-		pr.snapTick = r.ticks
+		r.sendSnap(to)
 		return
 	}
 	ents := r.log.slice(pr.next, r.appendLimit())
@@ -974,7 +978,21 @@ func (r *Raft) sendAppend(to ID) {
 		LogTerm: term,
 		Entries: ents,
 		Commit:  r.commit,
+		Context: r.readSeq,
 	})
+}
+
+func (r *Raft) sendSnap(to ID) {
+	snap := r.log.snapshot()
+	r.send(Message{
+		Type:     MsgSnap,
+		To:       to,
+		Index:    snap.Index,
+		LogTerm:  snap.Term,
+		Snapshot: &snap,
+		Context:  r.readSeq,
+	})
+	r.prs[to].snapTick = r.ticks
 }
 
 func (r *Raft) maybeCommit() {
@@ -1011,6 +1029,7 @@ func (r *Raft) commitTo(index uint64) {
 		r.commit = index
 		r.hsDirty = true
 		r.noteCommitted()
+		r.releaseReads()
 	}
 }
 
@@ -1025,27 +1044,71 @@ func (r *Raft) noteCommitted() {
 	}
 }
 
+// committedInTerm reports whether this leader has committed an entry of its
+// own term. Until then its commit index can trail entries that an earlier
+// leader committed, so it is not a safe read index (dissertation §6.4).
+func (r *Raft) committedInTerm() bool {
+	t, ok := r.log.term(r.commit)
+	return ok && t == r.term
+}
+
 func (r *Raft) queueRead(ctx uint64) {
+	if !r.committedInTerm() {
+		r.waitReads = append(r.waitReads, ctx)
+		return
+	}
+	if r.queueReadQuiet(ctx) {
+		r.bcastAppend()
+	}
+}
+
+// queueReadQuiet records a read and reports whether it needs a heartbeat
+// round to be confirmed.
+func (r *Raft) queueReadQuiet(ctx uint64) bool {
 	if r.leadLease && r.ackedOnce && r.quorumLive() && r.electionElapsed < r.electionTimeout {
 		r.readStates = append(r.readStates, ReadState{Index: r.commit, Context: ctx})
-		return
+		return false
 	}
 	if r.quorum() == 1 {
 		r.readStates = append(r.readStates, ReadState{Index: r.commit, Context: ctx})
-		return
+		return false
 	}
+	// A response only proves leadership at the time it was produced. The
+	// sequence number ties each acknowledgement to a heartbeat sent after
+	// the read arrived.
+	r.readSeq++
 	r.reads = append(r.reads, &readReq{
 		ctx:   ctx,
+		seq:   r.readSeq,
 		index: r.commit,
 		acks:  map[ID]bool{r.id: true},
 	})
-	r.bcastAppend()
+	return true
 }
 
-func (r *Raft) ackReads(from ID) {
+func (r *Raft) releaseReads() {
+	if len(r.waitReads) == 0 || r.role != RoleLeader || !r.committedInTerm() {
+		return
+	}
+	waiting := r.waitReads
+	r.waitReads = nil
+	bcast := false
+	for _, ctx := range waiting {
+		if r.queueReadQuiet(ctx) {
+			bcast = true
+		}
+	}
+	if bcast {
+		r.bcastAppend()
+	}
+}
+
+func (r *Raft) ackReads(from ID, seq uint64) {
 	var keep []*readReq
 	for _, req := range r.reads {
-		req.acks[from] = true
+		if req.seq <= seq {
+			req.acks[from] = true
+		}
 		if len(req.acks) >= r.quorum() {
 			r.readStates = append(r.readStates, ReadState{Index: req.index, Context: req.ctx})
 			continue

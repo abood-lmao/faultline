@@ -75,6 +75,7 @@ type cluster struct {
 	drop   func(Message) bool
 	et, ht int
 	bugs   Bugs
+	reads  []ReadState
 }
 
 func newCluster(t *testing.T, n int, bugs Bugs) *cluster {
@@ -128,6 +129,7 @@ func (c *cluster) drive(id ID, rd Ready) {
 	c.store[id].applyReady(rd)
 	c.nodes[id].Advance()
 	c.queue = append(c.queue, rd.Messages...)
+	c.reads = append(c.reads, rd.ReadStates...)
 }
 
 func (c *cluster) deliverAll() {
@@ -386,18 +388,25 @@ func TestCommitOldTermBugCommitsByCount(t *testing.T) {
 }
 
 func TestVoteIsPersistedBeforeItIsGranted(t *testing.T) {
+	src := rand.New(rand.NewPCG(9, 9))
+	r, err := New(Config{
+		ID: 3, Peers: []ID{1, 2, 3},
+		ElectionTick: 10, HeartbeatTick: 2, Rand: src,
+		Term: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := r.Step(Message{Type: MsgVote, From: 1, To: 3, Term: 5})
+	if len(rd.Messages) != 1 || rd.Messages[0].Reject {
+		t.Fatalf("vote not granted: %+v", rd.Messages)
+	}
+	if !rd.SaveState || rd.HardState.Vote != 1 || rd.HardState.Term != 5 {
+		t.Fatalf("grant sent without a durable vote: save=%v hs=%+v", rd.SaveState, rd.HardState)
+	}
+
 	c := newCluster(t, 3, Bugs{})
-	c.tick(1)
-	c.deliverAll()
-	if c.nodes[1].Role() != RolePreCandidate && c.nodes[1].Role() != RoleCandidate && c.nodes[1].Role() != RoleLeader {
-		// One tick may not be enough if the timeout is larger than 1.
-	}
 	c.campaign(1)
-	st := c.store[2]
-	if st.hs.Vote == 0 && c.nodes[1].Term() > 0 {
-		// Node 2 voted or the leader won with node 3. Whoever granted a vote
-		// must have that vote on disk.
-	}
 	granted := false
 	for _, id := range []ID{2, 3} {
 		if c.store[id].hs.Vote == 1 && c.store[id].hs.Term == c.nodes[1].Term() {
@@ -517,95 +526,116 @@ func TestReadIndexAfterQuorumHeartbeat(t *testing.T) {
 	c.campaign(1)
 	c.propose(1, []byte("v"))
 	c.tickAll(5)
-	rd, ok := c.nodes[1].ReadIndex(42)
+	rd, ok := c.nodes[1].ReadIndex(7)
 	if !ok {
 		t.Fatal("not leader")
 	}
+	if len(rd.ReadStates) != 0 {
+		t.Fatalf("read confirmed without a heartbeat round: %+v", rd.ReadStates)
+	}
+	c.reads = nil
 	c.drive(1, rd)
 	c.deliverAll()
-	// The confirming heartbeats are inside rd or the next tick.
-	c.tickAll(3)
-	// ReadIndex queues a read and broadcasts. Responses arrive via deliver.
-	// Drive a fresh read and deliver responses.
-	rd, ok = c.nodes[1].ReadIndex(7)
-	if !ok {
-		t.Fatal("not leader")
-	}
-	found := false
-	for _, rs := range rd.ReadStates {
-		if rs.Context == 7 {
-			found = true
-		}
-	}
-	c.drive(1, rd)
-	if !found {
-		c.deliverAll()
-		// Responses were applied inside deliverAll; the read state was in that Ready.
-		// Re-issue once the leader has quorum contact and inspect the returned Ready.
-		rd, ok = c.nodes[1].ReadIndex(9)
-		if !ok {
-			t.Fatal(ok)
-		}
-		c.drive(1, rd)
-		c.deliverAll()
-		// The state is produced while handling AppResp, which deliverAll already applied.
-		// Ask again; with no lease, it still needs a round trip, so look at messages.
-		if len(rd.ReadStates) != 0 {
-			found = true
-		}
-	}
-	// Direct white-box: after a round trip the read is in readStates before Advance.
-	n := c.nodes[1]
-	n.queueRead(99)
-	// Simulate both followers acking.
-	n.ackReads(2)
-	n.ackReads(3)
-	got := false
-	for _, rs := range n.readStates {
-		if rs.Context == 99 && rs.Index == n.Commit() {
-			got = true
-		}
-	}
-	if !got {
-		t.Fatalf("read index not confirmed: %+v commit=%d", n.readStates, n.Commit())
+	if len(c.reads) != 1 || c.reads[0].Context != 7 || c.reads[0].Index != c.nodes[1].Commit() {
+		t.Fatalf("reads=%+v commit=%d", c.reads, c.nodes[1].Commit())
 	}
 }
 
-func TestIgnoreStaleTermDropsNewerResponse(t *testing.T) {
-	src := rand.New(rand.NewPCG(3, 4))
+func TestReadIndexWaitsForCurrentTermCommit(t *testing.T) {
+	src := rand.New(rand.NewPCG(2, 2))
 	r, err := New(Config{
 		ID: 1, Peers: []ID{1, 2, 3},
 		ElectionTick: 10, HeartbeatTick: 2, Rand: src,
-		Bugs: Bugs{IgnoreStaleTerm: true},
-		Term: 2,
+		Term: 1,
+		Log:  []Entry{{Index: 1, Term: 1, Type: EntryCommand, Data: []byte("a")}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.role = RoleLeader
-	r.lead = 1
-	rd := r.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 5, Reject: true})
-	if r.Term() != 2 || r.Role() != RoleLeader {
-		t.Fatalf("bug stepped down: term=%d role=%s", r.Term(), r.Role())
+	r.term = 2
+	r.becomeLeader()
+	r.Advance()
+	rd, ok := r.ReadIndex(5)
+	if !ok {
+		t.Fatal("not leader")
 	}
-	if len(rd.Messages) != 0 {
-		t.Fatalf("unexpected messages %+v", rd.Messages)
+	if len(rd.ReadStates) != 0 || len(r.reads) != 0 || len(r.waitReads) != 1 {
+		t.Fatalf("read served before the term-2 no-op committed: states=%+v reads=%d", rd.ReadStates, len(r.reads))
 	}
-	// A correct server steps down.
-	src = rand.New(rand.NewPCG(3, 4))
-	ok, err := New(Config{
-		ID: 1, Peers: []ID{1, 2, 3},
-		ElectionTick: 10, HeartbeatTick: 2, Rand: src,
-		Term: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
+	r.Advance()
+	rd = r.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 2, Index: 2})
+	if r.Commit() != 2 {
+		t.Fatalf("commit=%d", r.Commit())
 	}
-	ok.role = RoleLeader
-	ok.lead = 1
-	ok.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 5, Reject: true})
-	if ok.Term() != 5 || ok.Role() != RoleFollower {
-		t.Fatalf("correct server term=%d role=%s", ok.Term(), ok.Role())
+	if len(r.waitReads) != 0 || len(r.reads) != 1 {
+		t.Fatalf("read not released: wait=%d reads=%d", len(r.waitReads), len(r.reads))
+	}
+	seq := r.reads[0].seq
+	found := false
+	for _, m := range rd.Messages {
+		if m.Type == MsgApp && m.Context == seq {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no heartbeat carries read seq %d: %+v", seq, rd.Messages)
+	}
+	r.Advance()
+	rd = r.Step(Message{Type: MsgAppResp, From: 3, To: 1, Term: 2, Index: 2, Context: seq})
+	if len(rd.ReadStates) != 1 || rd.ReadStates[0].Context != 5 || rd.ReadStates[0].Index != 2 {
+		t.Fatalf("read states=%+v", rd.ReadStates)
+	}
+}
+
+func TestReadIndexIgnoresAckFromEarlierHeartbeat(t *testing.T) {
+	c := newCluster(t, 3, Bugs{})
+	c.campaign(1)
+	c.tickAll(3)
+	n := c.nodes[1]
+	rd, _ := n.ReadIndex(1)
+	n.Advance()
+	if len(rd.ReadStates) != 0 {
+		t.Fatalf("states=%+v", rd.ReadStates)
+	}
+	seq := n.reads[0].seq
+	// Responses to heartbeats sent before the read only show the follower
+	// was in this term at some earlier time, not that it still is.
+	for _, from := range []ID{2, 3} {
+		rd = n.Step(Message{Type: MsgAppResp, From: from, To: 1, Term: n.Term(), Index: n.LastIndex(), Context: seq - 1})
+		n.Advance()
+		if len(rd.ReadStates) != 0 {
+			t.Fatalf("read confirmed by a stale ack: %+v", rd.ReadStates)
+		}
+	}
+	rd = n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: n.Term(), Index: n.LastIndex(), Context: seq})
+	if len(rd.ReadStates) != 1 {
+		t.Fatalf("read not confirmed by a fresh ack: %+v", rd.ReadStates)
+	}
+}
+
+func TestStaleResponseIsIgnored(t *testing.T) {
+	for _, bug := range []bool{false, true} {
+		src := rand.New(rand.NewPCG(3, 4))
+		r, err := New(Config{
+			ID: 1, Peers: []ID{1, 2, 3},
+			ElectionTick: 10, HeartbeatTick: 2, Rand: src,
+			Bugs: Bugs{AcceptStaleResponses: bug},
+			Term: 4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.startElection()
+		r.Advance()
+		// A grant from the term-4 election arrives after node 1 moved to term 5.
+		r.Step(Message{Type: MsgVoteResp, From: 2, To: 1, Term: 4})
+		r.Advance()
+		if bug && r.Role() != RoleLeader {
+			t.Fatalf("bug: stale grant not counted, role=%s", r.Role())
+		}
+		if !bug && r.Role() == RoleLeader {
+			t.Fatalf("leader in term %d from a term-4 grant", r.Term())
+		}
 	}
 }
 
@@ -838,6 +868,8 @@ func TestLeaderLeaseRead(t *testing.T) {
 		ID: 1, Peers: []ID{1, 2, 3},
 		ElectionTick: 10, HeartbeatTick: 2,
 		Rand: src, LeadLease: true, Term: 1,
+		Log:    []Entry{{Index: 1, Term: 1, Type: EntryNop}},
+		Commit: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
